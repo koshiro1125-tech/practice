@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ブロック崩し</title>
+<meta name="claude:search" content="ブラウザで遊べるブロック崩しゲーム（Breakout / Arkanoid 風）。ラケットを動かしてボールを跳ね返し、5色40個のブロックを壊して得点を競う。スマホのスライド操作、PCのマウスとキーボードに対応。紺色の背景に、スコア、ベスト、残りボール、リトライボタンを表示する。">
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    --w: min(100vw - 24px, (100vh - 100px) * 2 / 3, 480px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    overflow: hidden;
+    background: #14213d;
+    color: #f5f1e6;
+    font-family: "Hiragino Sans", "Noto Sans JP", "Yu Gothic", system-ui, sans-serif;
+    /* 指でのドラッグをスクロールやズームに取られないようにする */
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  @supports (height: 100dvh) {
+    body { height: 100dvh; --w: min(100vw - 24px, (100dvh - 100px) * 2 / 3, 480px); }
+  }
+  header {
+    width: var(--w);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .stat { font-size: 11px; color: #aab4cc; white-space: nowrap; }
+  .stat b {
+    display: block;
+    font-size: 20px;
+    line-height: 1.2;
+    color: #f5f1e6;
+    font-variant-numeric: tabular-nums;
+  }
+  button {
+    min-height: 44px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 8px;
+    background: #f5f1e6;
+    color: #14213d;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  button:hover { background: #fff; }
+  button:focus-visible { outline: 3px solid #fcbf49; outline-offset: 2px; }
+  #stage { position: relative; width: var(--w); aspect-ratio: 2 / 3; }
+  canvas { display: block; width: 100%; height: 100%; border-radius: 8px; background: #0b1428; }
+  #overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 20px;
+    border-radius: 8px;
+    background: rgba(11, 20, 40, .82);
+    text-align: center;
+  }
+  #overlay[hidden] { display: none; }
+  #overlay h1 { margin: 0; font-size: 30px; }
+  #overlay p { margin: 0; font-size: 14px; line-height: 1.8; white-space: pre-line; }
+  #overlay button { min-width: 160px; font-size: 16px; background: #fcbf49; }
+</style>
+</head>
+<body>
+<header>
+  <div class="stat">スコア<b id="score">0</b></div>
+  <div class="stat">ベスト<b id="best">0</b></div>
+  <div class="stat">残りボール<b id="lives">3</b></div>
+  <button id="retry" type="button">リトライ</button>
+</header>
+<main id="stage">
+  <canvas id="game" aria-label="ブロック崩しのゲーム画面"></canvas>
+  <div id="overlay">
+    <h1 id="title">ブロック崩し</h1>
+    <p id="message">スマホ：スライドで移動、離すと発射
+PC：マウス / ← → で移動
+クリック / スペースで発射</p>
+    <button id="start" type="button">スタート</button>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('game');
+const ctx = canvas.getContext('2d');
+
+// ゲーム内の座標は常に 400×600。表示サイズに合わせて拡大縮小する
+const W = 400, H = 600;
+const COLS = 8, GAP = 5, SIDE = 12, TOP = 50, BRICK_H = 20;
+const BRICK_W = (W - SIDE * 2 - GAP * (COLS - 1)) / COLS;
+const ROWS = [
+  { color: '#e63946', points: 50 },
+  { color: '#f77f00', points: 40 },
+  { color: '#fcbf49', points: 30 },
+  { color: '#52b788', points: 20 },
+  { color: '#4ea8de', points: 10 },
+];
+const START_SPEED = 300, MAX_SPEED = 520, SPEED_UP = 5;
+const KEY_SPEED = 480, LIVES = 3;
+const BEST_KEY = 'breakout-best';
+
+const paddle = { x: W / 2, y: H - 50, w: 80, h: 12 };
+const ball = { x: 0, y: 0, r: 7, vx: 0, vy: 0, speed: START_SPEED };
+const keys = { left: false, right: false };
+let bricks = [];
+let score = 0, lives = LIVES, best = loadBest();
+let state = 'title'; // title | ready（発射待ち） | play | over
+
+function loadBest() {
+  try { return Number(localStorage.getItem(BEST_KEY)) || 0; } catch { return 0; }
+}
+function saveBest() {
+  try { localStorage.setItem(BEST_KEY, best); } catch { /* 保存できない環境では何もしない */ }
+}
+
+function updateHud() {
+  $('score').textContent = score;
+  $('best').textContent = best;
+  $('lives').textContent = lives;
+}
+
+function resetBricks() {
+  bricks = ROWS.flatMap((row, r) => Array.from({ length: COLS }, (_, c) => ({
+    x: SIDE + c * (BRICK_W + GAP),
+    y: TOP + r * (BRICK_H + GAP),
+    color: row.color,
+    points: row.points,
+  })));
+}
+
+function holdBall() {
+  ball.x = paddle.x;
+  ball.y = paddle.y - ball.r - 1;
+}
+
+function newGame() {
+  score = 0;
+  lives = LIVES;
+  paddle.x = W / 2;
+  ball.speed = START_SPEED;
+  resetBricks();
+  holdBall();
+  state = 'ready';
+  $('overlay').hidden = true;
+  updateHud();
+}
+
+function launch() {
+  if (state !== 'ready') return;
+  setDirection((Math.random() - 0.5) * 0.9);
+  state = 'play';
+}
+
+// angle は真上を 0 とした角度（ラジアン）
+function setDirection(angle) {
+  ball.vx = Math.sin(angle) * ball.speed;
+  ball.vy = -Math.cos(angle) * ball.speed;
+}
+
+function endGame(cleared) {
+  state = 'over';
+  const isBest = score > best;
+  if (isBest) { best = score; saveBest(); }
+  updateHud();
+  $('title').textContent = cleared ? 'クリア！' : 'ゲームオーバー';
+  $('message').textContent = `スコア ${score}` + (isBest ? '\nベスト更新！' : '');
+  $('start').textContent = 'もう一度遊ぶ';
+  $('overlay').hidden = false;
+}
+
+function movePaddle(x) {
+  paddle.x = Math.max(paddle.w / 2, Math.min(W - paddle.w / 2, x));
+}
+
+function hitBrick() {
+  for (let i = 0; i < bricks.length; i++) {
+    const b = bricks[i];
+    const dx = ball.x - Math.max(b.x, Math.min(ball.x, b.x + BRICK_W));
+    const dy = ball.y - Math.max(b.y, Math.min(ball.y, b.y + BRICK_H));
+    if (dx * dx + dy * dy > ball.r * ball.r) continue;
+
+    // めり込みが浅い方の軸で、ブロックから離れる向きに跳ね返す
+    const cx = ball.x - (b.x + BRICK_W / 2);
+    const cy = ball.y - (b.y + BRICK_H / 2);
+    const overlapX = BRICK_W / 2 + ball.r - Math.abs(cx);
+    const overlapY = BRICK_H / 2 + ball.r - Math.abs(cy);
+    if (overlapX < overlapY) ball.vx = Math.abs(ball.vx) * Math.sign(cx || 1);
+    else ball.vy = Math.abs(ball.vy) * Math.sign(cy || 1);
+
+    bricks.splice(i, 1);
+    score += b.points;
+    const next = Math.min(MAX_SPEED, ball.speed + SPEED_UP);
+    ball.vx *= next / ball.speed;
+    ball.vy *= next / ball.speed;
+    ball.speed = next;
+    updateHud();
+    if (!bricks.length) endGame(true);
+    return;
+  }
+}
+
+function moveBall(dt) {
+  ball.x += ball.vx * dt;
+  ball.y += ball.vy * dt;
+
+  if (ball.x < ball.r) { ball.x = ball.r; ball.vx = Math.abs(ball.vx); }
+  if (ball.x > W - ball.r) { ball.x = W - ball.r; ball.vx = -Math.abs(ball.vx); }
+  if (ball.y < ball.r) { ball.y = ball.r; ball.vy = Math.abs(ball.vy); }
+
+  const offset = ball.x - paddle.x;
+  if (ball.vy > 0 &&
+      ball.y + ball.r >= paddle.y && ball.y < paddle.y + paddle.h &&
+      Math.abs(offset) <= paddle.w / 2 + ball.r) {
+    // 当たった位置で跳ね返る角度が変わる（端ほど横向き、最大約60度）
+    ball.y = paddle.y - ball.r;
+    const t = Math.max(-1, Math.min(1, offset / (paddle.w / 2)));
+    // 真上に往復し続けないよう、わずかに角度をつける
+    setDirection(t * 1.05 + (Math.random() - 0.5) * 0.06);
+  }
+
+  if (ball.y - ball.r > H) {
+    lives--;
+    updateHud();
+    if (lives === 0) { endGame(false); return; }
+    state = 'ready';
+    return;
+  }
+  hitBrick();
+}
+
+function update(dt) {
+  if (state !== 'ready' && state !== 'play') return;
+  const dir = keys.right - keys.left;
+  if (dir) movePaddle(paddle.x + dir * KEY_SPEED * dt);
+  if (state === 'ready') { holdBall(); return; }
+
+  // すり抜け防止のため、1回の移動が3px以下になるように分割する
+  const steps = Math.ceil(ball.speed * dt / 3);
+  for (let i = 0; i < steps && state === 'play'; i++) moveBall(dt / steps);
+}
+
+function draw() {
+  const scale = canvas.width / W;
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  for (const b of bricks) {
+    ctx.fillStyle = b.color;
+    ctx.fillRect(b.x, b.y, BRICK_W, BRICK_H);
+  }
+  ctx.fillStyle = '#f5f1e6';
+  ctx.fillRect(paddle.x - paddle.w / 2, paddle.y, paddle.w, paddle.h);
+  ctx.beginPath();
+  ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+  ctx.fill();
+  if (state === 'ready') {
+    ctx.fillStyle = '#aab4cc';
+    ctx.font = '15px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('タップ / クリック / スペースで発射', W / 2, 360);
+  }
+}
+
+function resize() {
+  const width = Math.round(canvas.clientWidth * (window.devicePixelRatio || 1));
+  canvas.width = width;
+  canvas.height = Math.round(width * H / W);
+  draw();
+}
+
+// --- 操作：マウスとタッチ（画面のどこをなぞっても動く） ---
+function pointTo(e) {
+  if (state !== 'ready' && state !== 'play') return;
+  const rect = canvas.getBoundingClientRect();
+  movePaddle((e.clientX - rect.left) / rect.width * W);
+}
+const onButton = e => e.target instanceof Element && e.target.closest('button');
+
+let activePointer = null; // 操作中の指。2本目以降の指は無視する
+addEventListener('pointerdown', e => {
+  if (onButton(e) || activePointer !== null || e.button !== 0) return;
+  activePointer = e.pointerId;
+  pointTo(e);
+  if (e.pointerType === 'mouse') launch();
+});
+addEventListener('pointermove', e => {
+  if (e.pointerType === 'mouse' || e.pointerId === activePointer) pointTo(e);
+});
+addEventListener('pointerup', e => {
+  if (e.pointerId !== activePointer) return;
+  activePointer = null;
+  if (e.pointerType !== 'mouse') launch(); // タッチは位置を決めて離すと発射
+});
+addEventListener('pointercancel', e => {
+  if (e.pointerId === activePointer) activePointer = null;
+});
+
+// --- 操作：キーボード ---
+const KEY_MAP = { ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right' };
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (KEY_MAP[e.code]) {
+    keys[KEY_MAP[e.code]] = true;
+    e.preventDefault();
+  } else if (e.code === 'Space' && !onButton(e)) {
+    e.preventDefault();
+    if (e.repeat) return;
+    if (state === 'ready') launch();
+    else if (state !== 'play') newGame();
+  }
+});
+addEventListener('keyup', e => {
+  if (KEY_MAP[e.code]) keys[KEY_MAP[e.code]] = false;
+});
+addEventListener('blur', () => { keys.left = keys.right = false; });
+
+for (const id of ['start', 'retry']) {
+  $(id).addEventListener('click', e => {
+    e.currentTarget.blur(); // スペースキーでボタンが再度押されるのを防ぐ
+    newGame();
+  });
+}
+
+addEventListener('resize', resize);
+
+let last = 0;
+function loop(now) {
+  // タブを離れていた間の時間は進めない
+  const dt = Math.min(Math.max(now - last, 0) / 1000, 1 / 30);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+resetBricks();
+holdBall();
+updateHud();
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
